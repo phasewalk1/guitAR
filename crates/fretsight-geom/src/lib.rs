@@ -355,9 +355,10 @@ mod tests {
         let blues = generate_scale_notes(&profile, PitchClass::A, ScaleKind::Blues);
         assert!(blues.iter().any(|n| n.string == 1 && n.fret == 6 && n.interval == 6));
 
-        // Verify all 5 required scale kinds parse & generate cleanly.
+        // Verify all 5 required scale kinds parse & generate cleanly (including hyphenated CLI style).
         for spec in [
             "A minor pentatonic",
+            "a-minor-pentatonic",
             "C major",
             "E natural minor",
             "D dorian",

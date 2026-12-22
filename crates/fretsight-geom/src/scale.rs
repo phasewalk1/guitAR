@@ -167,9 +167,9 @@ pub struct ScaleNote {
     pub is_root: bool,
 }
 
-/// Parse a human-readable scale string such as `"A minor pentatonic"` or `"E_blues"`.
+/// Parse a human-readable scale string such as `"A minor pentatonic"`, `"a-minor-pentatonic"`, or `"E_blues"`.
 pub fn parse_scale_spec(spec: &str) -> Result<(PitchClass, ScaleKind), ScaleError> {
-    let cleaned = spec.trim().replace('_', " ");
+    let cleaned = spec.trim().replace(['_', '-'], " ");
     let mut parts = cleaned.splitn(2, char::is_whitespace);
     let root_str = parts
         .next()

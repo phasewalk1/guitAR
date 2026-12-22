@@ -1,0 +1,31 @@
+{
+  "architecture": "FretboardPoseNet (MobileNetV3-Small + FPN + CoordConv + DSNT)",
+  "params": 980111,
+  "input_hw": [
+    192,
+    320
+  ],
+  "train_samples": 520,
+  "val_samples": 80,
+  "epochs": 12,
+  "device": "cpu",
+  "elapsed_sec": 403.85,
+  "best_val_metrics": {
+    "mean_err_720p_all_px": 12.3808,
+    "median_err_720p_all_px": 8.1774,
+    "mean_err_720p_vis_px": 11.8571,
+    "median_err_720p_vis_px": 7.7681,
+    "mean_err_720p_occ_px": 16.3307,
+    "in_frame_acc": 0.9641
+  },
+  "onnx_runtime_benchmark": {
+    "onnx_path": "models/fretboard_pose.onnx",
+    "onnx_size_mb": 3.825,
+    "ort_mean_err_720p_all_px": 12.381,
+    "ort_median_err_720p_all_px": 8.177,
+    "ort_mean_err_720p_vis_px": 11.857,
+    "ort_median_err_720p_vis_px": 7.768,
+    "ort_cpu_latency_ms": 4.794,
+    "ort_cpu_fps": 208.6
+  }
+}
