@@ -1,0 +1,9 @@
+name = "Epiphone Les Paul Junior (Ebony)"
+scale_length_mm = 628.65         # 24.75" Gibson/Epiphone scale
+num_frets = 22
+ref_fret = 17                    # Canonical KP6/KP7 reference fret (near neck-body joint)
+tuning_midi = [40, 45, 50, 55, 59, 64]  # E2 A2 D3 G3 B3 E4
+string_margin_ratio = 0.08
+inlay_frets = [3, 5, 7, 9, 12, 15, 17, 19, 21]
+double_inlay_frets = [12]
+fretboard_style = "dark_unbound" # Dark ebony/laurel, no edge binding, white pearloid dots

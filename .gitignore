@@ -1,0 +1,30 @@
+# Rust
+/target
+Cargo.lock
+
+# Python
+.venv/
+ml/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Datasets, scratch & generated media (keep assets/synth_grid.png tracked)
+scratch/
+data/
+datasets/
+runs/
+*.mp4
+*.wav
+*.onnx
+*.pt
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

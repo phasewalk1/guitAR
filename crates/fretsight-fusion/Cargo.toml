@@ -1,0 +1,12 @@
+[package]
+name = "fretsight-fusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fretsight-geom = { path = "../fretsight-geom" }
+serde.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

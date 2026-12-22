@@ -1,0 +1,17 @@
+[package]
+name = "fretsight-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable live hardware audio capture via cpal (requires ALSA dev headers on Linux).
+live-audio = ["dep:cpal"]
+
+[dependencies]
+ringbuf.workspace = true
+hound.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+cpal = { workspace = true, optional = true }

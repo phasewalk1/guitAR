@@ -1,0 +1,15 @@
+[project]
+name = "fretsight-ml"
+version = "0.1.0"
+description = "Synthetic fretboard dataset generator, pose training, and evaluation harness for FretSight"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "opencv-python-headless>=4.9",
+    "pillow>=10.0",
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["ml/tests"]

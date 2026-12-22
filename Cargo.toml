@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fretsight-geom",
+    "crates/fretsight-audio",
+    "crates/fretsight-fusion",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+nalgebra = "0.33"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+thiserror = "2.0"
+rand = "0.8"
+hound = "3.5"
+ringbuf = "0.4"
+cpal = "0.15"
