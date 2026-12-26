@@ -2,7 +2,7 @@
 
 **Real-time 72+ FPS (CPU) multimodal AR guitar fretboard overlay** fusing webcam 8-keypoint/homography tracking (CV) with `< 15 ms` real-FFT audio pitch detection (DSP) in Rust + Python.
 
-See [`SPEC.md`](SPEC.md) for the full engineering specification and [`docs/WRITEUP.md`](docs/WRITEUP.md) for the technical deep-dive & launch thread draft.
+See [`SPEC.md`](SPEC.md) for the full engineering specification.
 
 ## End-to-End AR Overlay Preview (Rust + ONNX Runtime)
 
