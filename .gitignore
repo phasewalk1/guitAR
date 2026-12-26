@@ -13,8 +13,9 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 
-# Datasets, scratch & generated media (keep assets/synth_grid.png, assets/overlay_preview.png, and compact models/*.onnx tracked)
+# Datasets, scratch & generated media (keep assets/*.png and compact models/*.onnx tracked)
 scratch/
+recordings/
 data/
 datasets/
 runs/

@@ -71,11 +71,23 @@ impl HandZoneEstimator {
             return Err(VisionError::ModelNotFound(path.display().to_string()));
         }
         let env = shared_ort_env()?;
+        // Tiny 9.9 KB hand-zone network runs in <0.2ms on 1 thread; disable spinning so its
+        // thread pool never contends with PoseDetector on multi-core CPUs.
         let session = Session::builder(&env)
             .map_err(|e| VisionError::Ort(e.to_string()))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| VisionError::Ort(e.to_string()))?
-            .with_intra_threads(config.intra_threads.max(1))
+            .with_intra_threads(1)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_inter_threads(1)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_parallel_execution(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_inter_op_spinning(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_memory_pattern(true)
             .map_err(|e| VisionError::Ort(e.to_string()))?
             .commit_from_file(path)
             .map_err(|e| VisionError::Ort(e.to_string()))?;
@@ -140,47 +152,79 @@ impl HandZoneEstimator {
         let max_x = (width - 1) as f64;
         let max_y = (height - 1) as f64;
 
+        let hm = homography.matrix();
+        let (h00, h01, h02) = (hm[(0, 0)], hm[(0, 1)], hm[(0, 2)]);
+        let (h10, h11, h12) = (hm[(1, 0)], hm[(1, 1)], hm[(1, 2)]);
+        let (h20, h21, h22) = (hm[(2, 0)], hm[(2, 1)], hm[(2, 2)]);
+
+        let du = u_max / HAND_ROI_W as f64;
+        let u_start = 0.5 * du;
+        let dx_u = h00 * du;
+        let dy_u = h10 * du;
+        let dw_u = h20 * du;
+        let stride = width * 3;
+
+        let (plane_r, rest) = self.roi_chw.split_at_mut(plane);
+        let (plane_g, plane_b) = rest.split_at_mut(plane);
+
         for row in 0..HAND_ROI_H {
             let v = HAND_ROI_V_MIN
                 + (HAND_ROI_V_MAX - HAND_ROI_V_MIN) * (row as f64 / (HAND_ROI_H - 1) as f64);
             let row_off = row * HAND_ROI_W;
 
+            let mut hx = h00 * u_start + h01 * v + h02;
+            let mut hy = h10 * u_start + h11 * v + h12;
+            let mut hw = h20 * u_start + h21 * v + h22;
+
             for col in 0..HAND_ROI_W {
-                let u = u_max * ((col as f64 + 0.5) / HAND_ROI_W as f64);
-                let (px, py) = homography.project(u, v);
                 let dst = row_off + col;
+                let inv_w = if hw.abs() < 1e-12 {
+                    1e12_f64.copysign(hw)
+                } else {
+                    1.0 / hw
+                };
+                let px = hx * inv_w;
+                let py = hy * inv_w;
+
+                hx += dx_u;
+                hy += dy_u;
+                hw += dw_u;
 
                 if px >= 0.0 && px < max_x && py >= 0.0 && py < max_y {
-                    let x0 = px.floor() as usize;
-                    let y0 = py.floor() as usize;
-                    let x1 = (x0 + 1).min(width - 1);
-                    let y1 = (y0 + 1).min(height - 1);
+                    let x0 = px as usize;
+                    let y0 = py as usize;
                     let wx = (px - x0 as f64) as f32;
                     let wy = (py - y0 as f64) as f32;
                     let wx0 = 1.0 - wx;
                     let wy0 = 1.0 - wy;
 
-                    let i00 = (y0 * width + x0) * 3;
-                    let i01 = (y0 * width + x1) * 3;
-                    let i10 = (y1 * width + x0) * 3;
-                    let i11 = (y1 * width + x1) * 3;
+                    let row0 = y0 * stride + x0 * 3;
+                    let row1 = row0 + stride;
 
                     let w00 = wy0 * wx0;
                     let w01 = wy0 * wx;
                     let w10 = wy * wx0;
                     let w11 = wy * wx;
 
-                    for c in 0..3 {
-                        let val = w00 * rgb[i00 + c] as f32
-                            + w01 * rgb[i01 + c] as f32
-                            + w10 * rgb[i10 + c] as f32
-                            + w11 * rgb[i11 + c] as f32;
-                        self.roi_chw[c * plane + dst] = val * inv_255;
-                    }
+                    plane_r[dst] = (w00 * rgb[row0] as f32
+                        + w01 * rgb[row0 + 3] as f32
+                        + w10 * rgb[row1] as f32
+                        + w11 * rgb[row1 + 3] as f32)
+                        * inv_255;
+                    plane_g[dst] = (w00 * rgb[row0 + 1] as f32
+                        + w01 * rgb[row0 + 4] as f32
+                        + w10 * rgb[row1 + 1] as f32
+                        + w11 * rgb[row1 + 4] as f32)
+                        * inv_255;
+                    plane_b[dst] = (w00 * rgb[row0 + 2] as f32
+                        + w01 * rgb[row0 + 5] as f32
+                        + w10 * rgb[row1 + 2] as f32
+                        + w11 * rgb[row1 + 5] as f32)
+                        * inv_255;
                 } else {
-                    self.roi_chw[dst] = 0.0;
-                    self.roi_chw[plane + dst] = 0.0;
-                    self.roi_chw[2 * plane + dst] = 0.0;
+                    plane_r[dst] = 0.0;
+                    plane_g[dst] = 0.0;
+                    plane_b[dst] = 0.0;
                 }
             }
         }

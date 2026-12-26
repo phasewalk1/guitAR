@@ -355,19 +355,43 @@ mod tests {
         let blues = generate_scale_notes(&profile, PitchClass::A, ScaleKind::Blues);
         assert!(blues.iter().any(|n| n.string == 1 && n.fret == 6 && n.interval == 6));
 
-        // Verify all 5 required scale kinds parse & generate cleanly (including hyphenated CLI style).
+        // Verify all 9 scale kinds parse & generate cleanly (including hyphenated CLI style).
         for spec in [
             "A minor pentatonic",
             "a-minor-pentatonic",
-            "C major",
+            "C major pentatonic",
             "E natural minor",
+            "C major",
             "D dorian",
             "G blues",
+            "E phrygian",
+            "F lydian",
+            "G mixolydian",
         ] {
             let (r, k) = parse_scale_spec(spec).expect("valid scale");
             let scale_notes = generate_scale_notes(&profile, r, k);
             assert!(!scale_notes.is_empty());
         }
+
+        // Verify hotkey presets 1..=9 map to all 9 unique scales with valid intervals.
+        assert_eq!(ScaleKind::ALL_PRESETS.len(), 9);
+        for preset in 1..=9u8 {
+            let kind = ScaleKind::from_preset_number(preset).expect("valid preset");
+            assert_eq!(kind.intervals()[0], 0);
+            assert!(!kind.display_name().is_empty());
+        }
+        assert!(ScaleKind::from_preset_number(0).is_none());
+        assert!(ScaleKind::from_preset_number(10).is_none());
+
+        // Verify PitchClass cycling wraps cleanly across all 12 semitones.
+        let mut pc = PitchClass::C;
+        for i in 0..12 {
+            assert_eq!(pc, PitchClass::ALL[i]);
+            pc = pc.next();
+        }
+        assert_eq!(pc, PitchClass::C);
+        assert_eq!(PitchClass::C.prev(), PitchClass::B);
+        assert_eq!(PitchClass::B.next(), PitchClass::C);
     }
 
     #[test]

@@ -93,11 +93,50 @@ impl LetterboxInfo {
     }
 }
 
+/// Fill only the letterbox border strips with `LETTERBOX_PAD_F32` (avoids touching interior pixels).
+#[inline]
+fn fill_letterbox_borders(
+    out_chw: &mut [f32],
+    dst_w: usize,
+    dst_h: usize,
+    pad_x: usize,
+    pad_y: usize,
+    new_w: usize,
+    new_h: usize,
+) {
+    let plane = dst_w * dst_h;
+    let bot_start = (pad_y + new_h) * dst_w;
+    let top_len = pad_y * dst_w;
+
+    for c in 0..3 {
+        let base = c * plane;
+        if top_len > 0 {
+            out_chw[base..base + top_len].fill(LETTERBOX_PAD_F32);
+        }
+        if bot_start < plane {
+            out_chw[base + bot_start..base + plane].fill(LETTERBOX_PAD_F32);
+        }
+        if pad_x > 0 || pad_x + new_w < dst_w {
+            for dy in 0..new_h {
+                let row = base + (pad_y + dy) * dst_w;
+                if pad_x > 0 {
+                    out_chw[row..row + pad_x].fill(LETTERBOX_PAD_F32);
+                }
+                let right_start = pad_x + new_w;
+                if right_start < dst_w {
+                    out_chw[row + right_start..row + dst_w].fill(LETTERBOX_PAD_F32);
+                }
+            }
+        }
+    }
+}
+
 /// Aspect-ratio-preserving letterbox resize from interleaved RGB24 (`src_h x src_w x 3`)
 /// into planar NCHW float32 (`3 x dst_h x dst_w`) in `[0.0, 1.0]`.
 ///
-/// Uses fast bilinear sampling (and exact 2x2/4x4 box-like area averaging when downscaling >= 2x)
-/// matching OpenCV `INTER_AREA` / `INTER_LINEAR` closely with zero per-frame allocations.
+/// Uses specialized exact integer-box downscaling (`4x4` for 720p, `6x6` for 1080p, `2x2` for 360p),
+/// general box-area averaging for >= 2x downscale, and bilinear interpolation otherwise — with zero
+/// per-frame allocations.
 pub fn letterbox_rgb_to_chw(
     rgb: &[u8],
     src_w: usize,
@@ -118,16 +157,94 @@ pub fn letterbox_rgb_to_chw(
 
     let plane = dst_w * dst_h;
     debug_assert!(out_chw.len() >= 3 * plane);
-    out_chw[..3 * plane].fill(LETTERBOX_PAD_F32);
 
     let info = LetterboxInfo::compute(src_w, src_h, dst_w, dst_h);
+    fill_letterbox_borders(out_chw, dst_w, dst_h, info.pad_x, info.pad_y, info.new_w, info.new_h);
+
     let inv_255 = 1.0_f32 / 255.0_f32;
+    let stride_rgb = src_w * 3;
+
+    // Fast path 1: exact 4x4 box average (e.g. 1280x720 -> 320x180, matching cv2.INTER_AREA).
+    if src_w == info.new_w * 4 && src_h == info.new_h * 4 {
+        let norm = 1.0_f32 / (16.0_f32 * 255.0_f32);
+        let (plane_r, rest) = out_chw.split_at_mut(plane);
+        let (plane_g, plane_b) = rest.split_at_mut(plane);
+
+        for dy in 0..info.new_h {
+            let sy = dy * 4;
+            let r0 = &rgb[sy * stride_rgb..(sy + 1) * stride_rgb];
+            let r1 = &rgb[(sy + 1) * stride_rgb..(sy + 2) * stride_rgb];
+            let r2 = &rgb[(sy + 2) * stride_rgb..(sy + 3) * stride_rgb];
+            let r3 = &rgb[(sy + 3) * stride_rgb..(sy + 4) * stride_rgb];
+            let dst_row = (info.pad_y + dy) * dst_w + info.pad_x;
+            let out_r = &mut plane_r[dst_row..dst_row + info.new_w];
+            let out_g = &mut plane_g[dst_row..dst_row + info.new_w];
+            let out_b = &mut plane_b[dst_row..dst_row + info.new_w];
+
+            for dx in 0..info.new_w {
+                let x = dx * 12; // 4 pixels * 3 channels
+                let c0 = &r0[x..x + 12];
+                let c1 = &r1[x..x + 12];
+                let c2 = &r2[x..x + 12];
+                let c3 = &r3[x..x + 12];
+
+                let sr = (c0[0] as u32 + c0[3] as u32 + c0[6] as u32 + c0[9] as u32)
+                    + (c1[0] as u32 + c1[3] as u32 + c1[6] as u32 + c1[9] as u32)
+                    + (c2[0] as u32 + c2[3] as u32 + c2[6] as u32 + c2[9] as u32)
+                    + (c3[0] as u32 + c3[3] as u32 + c3[6] as u32 + c3[9] as u32);
+                let sg = (c0[1] as u32 + c0[4] as u32 + c0[7] as u32 + c0[10] as u32)
+                    + (c1[1] as u32 + c1[4] as u32 + c1[7] as u32 + c1[10] as u32)
+                    + (c2[1] as u32 + c2[4] as u32 + c2[7] as u32 + c2[10] as u32)
+                    + (c3[1] as u32 + c3[4] as u32 + c3[7] as u32 + c3[10] as u32);
+                let sb = (c0[2] as u32 + c0[5] as u32 + c0[8] as u32 + c0[11] as u32)
+                    + (c1[2] as u32 + c1[5] as u32 + c1[8] as u32 + c1[11] as u32)
+                    + (c2[2] as u32 + c2[5] as u32 + c2[8] as u32 + c2[11] as u32)
+                    + (c3[2] as u32 + c3[5] as u32 + c3[8] as u32 + c3[11] as u32);
+
+                out_r[dx] = sr as f32 * norm;
+                out_g[dx] = sg as f32 * norm;
+                out_b[dx] = sb as f32 * norm;
+            }
+        }
+        return Ok(info);
+    }
+
+    // Fast path 2: exact 2x2 box average (e.g. 640x360 -> 320x180).
+    if src_w == info.new_w * 2 && src_h == info.new_h * 2 {
+        let norm = 1.0_f32 / (4.0_f32 * 255.0_f32);
+        let (plane_r, rest) = out_chw.split_at_mut(plane);
+        let (plane_g, plane_b) = rest.split_at_mut(plane);
+
+        for dy in 0..info.new_h {
+            let sy = dy * 2;
+            let r0 = &rgb[sy * stride_rgb..(sy + 1) * stride_rgb];
+            let r1 = &rgb[(sy + 1) * stride_rgb..(sy + 2) * stride_rgb];
+            let dst_row = (info.pad_y + dy) * dst_w + info.pad_x;
+            let out_r = &mut plane_r[dst_row..dst_row + info.new_w];
+            let out_g = &mut plane_g[dst_row..dst_row + info.new_w];
+            let out_b = &mut plane_b[dst_row..dst_row + info.new_w];
+
+            for dx in 0..info.new_w {
+                let x = dx * 6;
+                let c0 = &r0[x..x + 6];
+                let c1 = &r1[x..x + 6];
+                let sr = c0[0] as u32 + c0[3] as u32 + c1[0] as u32 + c1[3] as u32;
+                let sg = c0[1] as u32 + c0[4] as u32 + c1[1] as u32 + c1[4] as u32;
+                let sb = c0[2] as u32 + c0[5] as u32 + c1[2] as u32 + c1[5] as u32;
+                out_r[dx] = sr as f32 * norm;
+                out_g[dx] = sg as f32 * norm;
+                out_b[dx] = sb as f32 * norm;
+            }
+        }
+        return Ok(info);
+    }
+
     let scale_x = src_w as f64 / info.new_w as f64;
     let scale_y = src_h as f64 / info.new_h as f64;
     let use_area = scale_x >= 2.0 && scale_y >= 2.0;
 
     if use_area {
-        // Fast box-area downsampling matching cv2.INTER_AREA (e.g. 1280x720 -> 320x180 is exact 4x4!).
+        // General box-area downsampling matching cv2.INTER_AREA (e.g. 1920x1080 -> 320x180).
         for dy in 0..info.new_h {
             let sy0 = ((dy as f64 * scale_y).floor() as usize).min(src_h - 1);
             let sy1 = (((dy + 1) as f64 * scale_y).ceil() as usize).clamp(sy0 + 1, src_h);
@@ -143,7 +260,7 @@ pub fn letterbox_rgb_to_chw(
                 let count = ((sy1 - sy0) * (sx1 - sx0)) as f32;
 
                 for sy in sy0..sy1 {
-                    let row_off = sy * src_w * 3;
+                    let row_off = sy * stride_rgb;
                     for sx in sx0..sx1 {
                         let idx = row_off + sx * 3;
                         sr += rgb[idx] as u32;
@@ -213,7 +330,7 @@ impl Default for PoseDetectorConfig {
         Self {
             input_width: DEFAULT_POSE_INPUT_W,
             input_height: DEFAULT_POSE_INPUT_H,
-            intra_threads: 4,
+            intra_threads: 2,
         }
     }
 }
@@ -226,7 +343,7 @@ pub struct PoseDetector {
 }
 
 impl PoseDetector {
-    /// Load an ONNX fretboard pose model from disk.
+    /// Load an ONNX fretboard pose model from disk with latency-tuned ONNX Runtime options.
     pub fn from_file(
         model_path: impl AsRef<Path>,
         config: PoseDetectorConfig,
@@ -242,6 +359,18 @@ impl PoseDetector {
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| VisionError::Ort(e.to_string()))?
             .with_intra_threads(config.intra_threads.max(1))
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_inter_threads(1)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_parallel_execution(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_memory_pattern(true)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_inter_op_spinning(false)
+            .map_err(|e| VisionError::Ort(e.to_string()))?
+            .with_dimension_override("batch", 1)
             .map_err(|e| VisionError::Ort(e.to_string()))?
             .commit_from_file(path)
             .map_err(|e| VisionError::Ort(e.to_string()))?;
