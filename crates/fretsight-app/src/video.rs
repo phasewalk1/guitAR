@@ -281,3 +281,102 @@ impl VideoEncoder {
         Ok(())
     }
 }
+
+/// Live `.mp4` demo recorder: streams rendered RGB24 frames to an `ffmpeg` subprocess while
+/// collecting live mono `f32` audio samples, then remuxes audio+video into a self-contained `.mp4`
+/// on `finish()`.
+pub struct LiveClipRecorder {
+    final_path: std::path::PathBuf,
+    temp_video_path: std::path::PathBuf,
+    temp_wav_path: std::path::PathBuf,
+    encoder: VideoEncoder,
+    sample_rate: u32,
+    audio_samples: Vec<f32>,
+}
+
+impl LiveClipRecorder {
+    pub fn start(
+        final_path: impl AsRef<Path>,
+        width: usize,
+        height: usize,
+        fps: f64,
+        sample_rate: u32,
+    ) -> Result<Self, VideoError> {
+        let final_path = final_path.as_ref().to_path_buf();
+        if let Some(parent) = final_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let stem = final_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("live_take");
+        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+        let temp_video_path = parent.join(format!(".{stem}_video_only.mp4"));
+        let temp_wav_path = parent.join(format!(".{stem}_audio.wav"));
+
+        let encoder = VideoEncoder::open(&temp_video_path, width, height, fps, None)?;
+        Ok(Self {
+            final_path,
+            temp_video_path,
+            temp_wav_path,
+            encoder,
+            sample_rate,
+            audio_samples: Vec::with_capacity(sample_rate as usize * 30),
+        })
+    }
+
+    pub fn push_frame(&mut self, rgb: &[u8], audio_chunk: &[f32]) -> Result<(), VideoError> {
+        self.encoder.write_frame(rgb)?;
+        if !audio_chunk.is_empty() {
+            self.audio_samples.extend_from_slice(audio_chunk);
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<std::path::PathBuf, VideoError> {
+        self.encoder.finish()?;
+
+        if self.audio_samples.is_empty() {
+            std::fs::rename(&self.temp_video_path, &self.final_path)?;
+            return Ok(self.final_path);
+        }
+
+        // Write collected mono f32 audio to temporary WAV and mux with copy-stream H.264 video.
+        if let Err(err) =
+            fretsight_audio::WavReplay::write_mono_f32(&self.temp_wav_path, self.sample_rate, &self.audio_samples)
+        {
+            let _ = std::fs::rename(&self.temp_video_path, &self.final_path);
+            return Err(VideoError::FfmpegStatus(format!("wav write failed: {err}")));
+        }
+
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&self.temp_video_path)
+            .arg("-i")
+            .arg(&self.temp_wav_path)
+            .args([
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-ac", "1", "-c:a", "aac",
+                "-b:a", "192k", "-shortest",
+            ])
+            .arg(&self.final_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|source| VideoError::Spawn {
+                tool: "ffmpeg",
+                source,
+            })?;
+
+        let _ = std::fs::remove_file(&self.temp_video_path);
+        let _ = std::fs::remove_file(&self.temp_wav_path);
+
+        if !status.success() {
+            return Err(VideoError::FfmpegStatus(status.to_string()));
+        }
+        Ok(self.final_path)
+    }
+}
+

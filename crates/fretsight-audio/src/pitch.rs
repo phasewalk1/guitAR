@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::fft::RealAutocorrFft;
 use crate::ring_buffer::AudioConsumer;
 
 /// Configuration for the low-latency MPM/YIN pitch and RMS/HFC onset detector.
@@ -9,7 +10,7 @@ pub struct PitchDetectorConfig {
     pub sample_rate: u32,
     /// Analysis window size in samples (must be `<= 1024` at 48 kHz per SPEC).
     pub window_size: usize,
-    /// Hop size in samples between consecutive analysis frames (default 128 = 2.67 ms @ 48 kHz).
+    /// Hop size in samples between consecutive analysis frames (default 64 = 1.33 ms @ 48 kHz).
     pub hop_size: usize,
     /// Lowest detectable frequency in Hz (default 75.0 Hz, covering Drop-D / E2 = 82.41 Hz).
     pub min_freq_hz: f32,
@@ -29,6 +30,9 @@ pub struct PitchDetectorConfig {
     pub onset_hfc_ratio: f32,
     /// Minimum refractory interval between consecutive onsets in milliseconds.
     pub onset_refractory_ms: f32,
+    /// Steady-state sustain hop stride multiplier (1 = every hop, 4 = every 4th hop during locked sustain).
+    /// Post-onset attacks always run at stride 1 for `< 15 ms` lock latency.
+    pub sustain_hop_stride: usize,
 }
 
 impl Default for PitchDetectorConfig {
@@ -46,6 +50,7 @@ impl Default for PitchDetectorConfig {
             onset_rms_ratio: 2.2,
             onset_hfc_ratio: 3.0,
             onset_refractory_ms: 35.0,
+            sustain_hop_stride: 4,
         }
     }
 }
@@ -76,15 +81,23 @@ pub struct PitchFrame {
 }
 
 /// Real-time low-latency pitch + onset detector combining:
-/// - **RMS + High-Frequency Content (HFC)** onset detection on 128-sample (2.67 ms) hops,
-/// - **Post-onset adaptive-window MPM (McLeod Pitch Method / NSDF)** with parabolic lag interpolation
-///   within a `<= 1024`-sample rolling window (`< 15 ms` onset-to-pitch latency across all 6 guitar strings).
+/// - **RMS + High-Frequency Content (HFC)** onset detection on every 64-sample (1.33 ms) hop,
+/// - **FFT-accelerated post-onset adaptive-window MPM (McLeod Pitch Method / NSDF)** with
+///   parabolic lag interpolation (`O(N log N)` exact Wiener–Khinchin autocorrelation, zero per-hop
+///   allocations, `< 15 ms` onset-to-pitch latency across all 6 guitar strings),
+/// - **Adaptive sustain stride**: runs MPM on every 64-sample hop during post-onset attack and
+///   strides every `sustain_hop_stride` hops during locked steady sustain.
 pub struct PitchOnsetDetector {
     config: PitchDetectorConfig,
     window: Vec<f32>,
     hop_scratch: Vec<f32>,
     hop_fill: usize,
+    centered: Vec<f32>,
+    acf_buf: Vec<f32>,
     nsdf: Vec<f32>,
+    key_maxima: Vec<(usize, f32)>,
+    fft_small: RealAutocorrFft,
+    fft_full: RealAutocorrFft,
     total_samples: u64,
     prev_sample: f32,
     rms_env: f32,
@@ -92,6 +105,9 @@ pub struct PitchOnsetDetector {
     samples_since_onset: usize,
     refractory_samples: usize,
     in_active_note: bool,
+    sustain_hops_since_eval: usize,
+    last_freq_hz: Option<f32>,
+    last_confidence: f32,
 }
 
 impl PitchOnsetDetector {
@@ -104,11 +120,23 @@ impl PitchOnsetDetector {
         let refractory_samples =
             ((config.onset_refractory_ms / 1000.0) * config.sample_rate as f32).round() as usize;
 
+        // Full FFT length must satisfy N >= window_size + max_lag so autocorrelation is strictly linear.
+        let sr = config.sample_rate as f32;
+        let max_lag_for_freq = (sr / config.min_freq_hz).ceil() as usize;
+        let max_lag = max_lag_for_freq.min(config.window_size);
+        let full_fft_n = (config.window_size + max_lag + 1).next_power_of_two().max(512);
+        let small_fft_n = (full_fft_n / 2).max(512);
+
         Self {
             window: vec![0.0; config.window_size],
             hop_scratch: vec![0.0; config.hop_size],
             hop_fill: 0,
+            centered: vec![0.0; config.window_size],
+            acf_buf: vec![0.0; config.window_size + 1],
             nsdf: vec![0.0; config.window_size],
+            key_maxima: Vec::with_capacity(32),
+            fft_small: RealAutocorrFft::new(small_fft_n),
+            fft_full: RealAutocorrFft::new(full_fft_n),
             total_samples: 0,
             prev_sample: 0.0,
             rms_env: 1e-5,
@@ -116,6 +144,9 @@ impl PitchOnsetDetector {
             samples_since_onset: config.window_size,
             refractory_samples,
             in_active_note: false,
+            sustain_hops_since_eval: 0,
+            last_freq_hz: None,
+            last_confidence: 0.0,
             config,
         }
     }
@@ -132,15 +163,25 @@ impl PitchOnsetDetector {
     /// Drain all available samples from an `AudioConsumer` ring buffer and return all completed `PitchFrame`s.
     pub fn process_ring_buffer(&mut self, consumer: &mut AudioConsumer) -> Vec<PitchFrame> {
         let mut frames = Vec::new();
+        self.process_ring_buffer_into(consumer, &mut frames);
+        frames
+    }
+
+    /// Drain all available samples from an `AudioConsumer` ring buffer, appending completed
+    /// `PitchFrame`s into the caller-supplied reusable `out` buffer (zero per-frame heap allocations).
+    pub fn process_ring_buffer_into(
+        &mut self,
+        consumer: &mut AudioConsumer,
+        out: &mut Vec<PitchFrame>,
+    ) {
         let mut tmp = [0.0_f32; 512];
         loop {
             let n = consumer.pop_slice(&mut tmp);
             if n == 0 {
                 break;
             }
-            self.process_samples(&tmp[..n], &mut frames);
+            self.process_samples(&tmp[..n], out);
         }
-        frames
     }
 
     /// Push an arbitrary slice of mono `f32` samples and append any completed `PitchFrame`s to `out`.
@@ -206,8 +247,13 @@ impl PitchOnsetDetector {
             let offset_in_hop = first_above_gate.unwrap_or(0);
             self.samples_since_onset = hop - offset_in_hop;
             self.in_active_note = true;
+            self.sustain_hops_since_eval = 0;
+            self.last_freq_hz = None;
+            self.last_confidence = 0.0;
         } else if rms < self.config.rms_gate * 0.5 {
             self.in_active_note = false;
+            self.last_freq_hz = None;
+            self.last_confidence = 0.0;
         }
 
         // Update exponential envelope trackers (faster attack, slower decay).
@@ -220,6 +266,8 @@ impl PitchOnsetDetector {
 
         // Gate silent frames immediately.
         if rms < self.config.rms_gate {
+            self.last_freq_hz = None;
+            self.last_confidence = 0.0;
             return PitchFrame {
                 timestamp_sec,
                 rms,
@@ -238,7 +286,27 @@ impl PitchOnsetDetector {
         let active_len = self.samples_since_onset.clamp(hop, win);
         let start = win - active_len;
 
-        let (freq_hz, confidence) = self.estimate_pitch_mpm(start, active_len);
+        // Adaptive hop stride:
+        // - Always run full MPM on every 64-sample hop during the first ~28ms after an onset
+        //   or whenever pitch is not yet confidently locked (guarantees < 15 ms lock latency!).
+        // - During steady locked sustain, evaluate full MPM every `sustain_hop_stride` hops
+        //   (e.g., every 256 samples = 5.33 ms = 187.5 Hz update rate, still 6x faster than 30fps).
+        let stride = self.config.sustain_hop_stride.max(1);
+        let in_steady_sustain = !is_onset
+            && self.samples_since_onset >= win + 256
+            && self.last_freq_hz.is_some()
+            && self.last_confidence >= self.config.clarity_threshold;
+
+        let (freq_hz, confidence) = if in_steady_sustain && self.sustain_hops_since_eval + 1 < stride {
+            self.sustain_hops_since_eval += 1;
+            (self.last_freq_hz, self.last_confidence)
+        } else {
+            self.sustain_hops_since_eval = 0;
+            let res = self.estimate_pitch_mpm(start, active_len);
+            self.last_freq_hz = res.0;
+            self.last_confidence = res.1;
+            res
+        };
 
         let (midi_pitch, nearest_midi, cents_offset) = match freq_hz {
             Some(f) => {
@@ -265,6 +333,8 @@ impl PitchOnsetDetector {
     }
 
     /// McLeod Pitch Method (NSDF) pitch estimator over `&self.window[start .. start + len]`.
+    /// Uses FFT-accelerated linear autocorrelation for `len > 256` and tight contiguous
+    /// zero-mean dot products for short early post-onset windows (`len <= 256`).
     fn estimate_pitch_mpm(&mut self, start: usize, len: usize) -> (Option<f32>, f32) {
         let sr = self.config.sample_rate as f32;
         let tau_min = (sr / self.config.max_freq_hz).floor().max(2.0) as usize;
@@ -276,51 +346,71 @@ impl PitchOnsetDetector {
             return (None, 0.0);
         }
 
-        let slice = &self.window[start..start + len];
+        // Remove DC offset into reusable `centered[..len]` buffer and accumulate total energy.
+        let mut sum = 0.0_f32;
+        for &v in &self.window[start..start + len] {
+            sum += v;
+        }
+        let mean = sum / len as f32;
 
-        // Remove DC offset on the active slice to keep NSDF unbiased.
-        let mean = slice.iter().copied().sum::<f32>() / len as f32;
-
-        // Compute NSDF(tau) for tau in 0..=tau_max.
-        // Using incremental squared-energy sums makes m'(tau) O(1) per lag!
         let mut total_sq = 0.0_f32;
-        for &v in slice {
-            let d = v - mean;
+        for (dst, &src) in self.centered[..len]
+            .iter_mut()
+            .zip(&self.window[start..start + len])
+        {
+            let d = src - mean;
+            *dst = d;
             total_sq += d * d;
         }
         if total_sq < 1e-8 {
             return (None, 0.0);
         }
 
+        // Compute linear autocorrelation acf[0..=tau_max].
+        if len <= 256 {
+            let x = &self.centered[..len];
+            self.acf_buf[0] = total_sq;
+            for tau in 1..=tau_max {
+                let count = len - tau;
+                let s0 = &x[..count];
+                let s1 = &x[tau..tau + count];
+                let mut acf = 0.0_f32;
+                for i in 0..count {
+                    acf += s0[i] * s1[i];
+                }
+                self.acf_buf[tau] = acf;
+            }
+        } else if len + tau_max <= self.fft_small.real_len() {
+            self.fft_small
+                .autocorrelate(&self.centered[..len], tau_max, &mut self.acf_buf);
+        } else {
+            self.fft_full
+                .autocorrelate(&self.centered[..len], tau_max, &mut self.acf_buf);
+        }
+
+        // Normalize into NSDF(tau) = 2 * acf[tau] / (energy_prefix + energy_suffix) in O(tau_max).
         self.nsdf[0] = 1.0;
         let mut energy_prefix = total_sq;
         let mut energy_suffix = total_sq;
+        let x = &self.centered[..len];
 
         for tau in 1..=tau_max {
-            let dropped_end = slice[len - tau] - mean;
-            let dropped_start = slice[tau - 1] - mean;
+            let dropped_end = x[len - tau];
+            let dropped_start = x[tau - 1];
             energy_prefix -= dropped_end * dropped_end;
             energy_suffix -= dropped_start * dropped_start;
             let denom = energy_prefix + energy_suffix;
 
             if denom <= 1e-9 {
                 self.nsdf[tau] = 0.0;
-                continue;
+            } else {
+                self.nsdf[tau] = (2.0 * self.acf_buf[tau] / denom).clamp(-1.0, 1.0);
             }
-
-            let count = len - tau;
-            let mut acf = 0.0_f32;
-            let s0 = &slice[..count];
-            let s1 = &slice[tau..tau + count];
-            for i in 0..count {
-                acf += (s0[i] - mean) * (s1[i] - mean);
-            }
-            self.nsdf[tau] = (2.0 * acf / denom).clamp(-1.0, 1.0);
         }
 
-        // Peak picking (McLeod & Wyvill 2005):
+        // Peak picking (McLeod & Wyvill 2005) using reusable `key_maxima` buffer (zero alloc):
         // Find key maxima (highest positive peak in each positive lobe after the first negative zero-crossing).
-        let mut key_maxima: Vec<(usize, f32)> = Vec::with_capacity(16);
+        self.key_maxima.clear();
         let mut seen_negative = false;
         let mut in_positive_lobe = false;
         let mut lobe_best_tau = 0usize;
@@ -345,7 +435,7 @@ impl PitchOnsetDetector {
                 }
             } else if in_positive_lobe {
                 if lobe_best_tau >= tau_min {
-                    key_maxima.push((lobe_best_tau, lobe_best_val));
+                    self.key_maxima.push((lobe_best_tau, lobe_best_val));
                 }
                 in_positive_lobe = false;
             }
@@ -357,14 +447,15 @@ impl PitchOnsetDetector {
             && self.nsdf[lobe_best_tau] >= self.nsdf[lobe_best_tau - 1]
             && self.nsdf[lobe_best_tau] >= self.nsdf[lobe_best_tau + 1]
         {
-            key_maxima.push((lobe_best_tau, lobe_best_val));
+            self.key_maxima.push((lobe_best_tau, lobe_best_val));
         }
 
-        if key_maxima.is_empty() {
+        if self.key_maxima.is_empty() {
             return (None, 0.0);
         }
 
-        let max_clarity = key_maxima
+        let max_clarity = self
+            .key_maxima
             .iter()
             .map(|&(_, v)| v)
             .fold(0.0_f32, f32::max);
@@ -373,10 +464,11 @@ impl PitchOnsetDetector {
         }
 
         let cutoff = self.config.mpm_peak_ratio * max_clarity;
-        let &(best_tau, best_val) = key_maxima
+        let &(best_tau, best_val) = self
+            .key_maxima
             .iter()
             .find(|&&(_, v)| v >= cutoff)
-            .unwrap_or(&key_maxima[0]);
+            .unwrap_or(&self.key_maxima[0]);
 
         // Parabolic interpolation around `best_tau` for sub-sample precision (< 1 cent).
         let refined_tau = if best_tau > 1 && best_tau < tau_max {

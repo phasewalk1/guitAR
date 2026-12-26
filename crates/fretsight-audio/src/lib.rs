@@ -2,11 +2,13 @@
 //! live capture (`live-audio` feature), and `<15ms` MPM/YIN pitch + RMS/HFC onset detector.
 
 pub mod capture;
+pub mod fft;
 pub mod pitch;
 pub mod ring_buffer;
 pub mod wav;
 
 pub use capture::{AudioInputConfig, CaptureError, LiveAudioCapture};
+pub use fft::RealAutocorrFft;
 pub use pitch::{
     freq_to_midi, midi_to_freq, pitch_error_cents, PitchDetectorConfig, PitchFrame,
     PitchOnsetDetector,
@@ -259,6 +261,35 @@ mod tests {
              avg_err={avg_cents:.2} cents (max={max_cents_err:.2} cents), \
              avg_lock_latency={avg_lat:.2} ms (max={max_lock_latency_ms:.2} ms), \
              max_compute={max_compute_ms:.3} ms/hop"
+        );
+    }
+
+    #[test]
+    fn test_fft_autocorrelation_matches_naive_exact() {
+        let sig = synthesize_karplus_strong(110.0, 48_000, 0.04, 0.997, 777);
+        let len = 1024;
+        let max_lag = 640;
+        let mut centered = sig[200..200 + len].to_vec();
+        let mean = centered.iter().sum::<f32>() / len as f32;
+        for v in &mut centered {
+            *v -= mean;
+        }
+
+        let mut fft = RealAutocorrFft::new(2048);
+        let mut acf_fft = vec![0.0_f32; max_lag + 1];
+        fft.autocorrelate(&centered, max_lag, &mut acf_fft);
+
+        let mut max_abs_diff = 0.0_f32;
+        for tau in 0..=max_lag {
+            let mut naive = 0.0_f32;
+            for i in 0..(len - tau) {
+                naive += centered[i] * centered[i + tau];
+            }
+            max_abs_diff = max_abs_diff.max((acf_fft[tau] - naive).abs());
+        }
+        assert!(
+            max_abs_diff < 1e-3,
+            "FFT autocorrelation differed from naive by {max_abs_diff}"
         );
     }
 }

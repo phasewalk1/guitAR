@@ -34,9 +34,42 @@ pub enum PitchClass {
 }
 
 impl PitchClass {
+    /// All 12 chromatic pitch classes in ascending semitone order (`C` through `B`).
+    pub const ALL: [Self; 12] = [
+        Self::C,
+        Self::Cs,
+        Self::D,
+        Self::Ds,
+        Self::E,
+        Self::F,
+        Self::Fs,
+        Self::G,
+        Self::Gs,
+        Self::A,
+        Self::As,
+        Self::B,
+    ];
+
     #[inline]
     pub fn semitone(self) -> u8 {
         self as u8
+    }
+
+    #[inline]
+    pub fn from_semitone(semitone: u8) -> Self {
+        Self::from_midi(semitone)
+    }
+
+    /// Next chromatic pitch class ascending (`C -> C# -> ... -> B -> C`).
+    #[inline]
+    pub fn next(self) -> Self {
+        Self::from_midi((self as u8 + 1) % 12)
+    }
+
+    /// Previous chromatic pitch class descending (`C -> B -> ... -> C# -> C`).
+    #[inline]
+    pub fn prev(self) -> Self {
+        Self::from_midi((self as u8 + 11) % 12)
     }
 
     #[inline]
@@ -97,35 +130,70 @@ impl FromStr for PitchClass {
     }
 }
 
-/// Supported musical scale types for AR fretboard overlays.
+/// Supported musical scale types for AR fretboard overlays (9 live hotkey presets `1`–`9`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScaleKind {
     MinorPentatonic,
-    Major,
+    MajorPentatonic,
     NaturalMinor,
+    Major,
     Dorian,
     Blues,
+    Phrygian,
+    Lydian,
+    Mixolydian,
 }
 
 impl ScaleKind {
+    /// Canonical 9 live-mode scale presets bound to hotkeys `1`–`9`.
+    pub const ALL_PRESETS: [Self; 9] = [
+        Self::MinorPentatonic,
+        Self::MajorPentatonic,
+        Self::NaturalMinor,
+        Self::Major,
+        Self::Dorian,
+        Self::Blues,
+        Self::Phrygian,
+        Self::Lydian,
+        Self::Mixolydian,
+    ];
+
+    /// Look up a scale preset by 1-based hotkey number (`1..=9`).
+    #[inline]
+    pub fn from_preset_number(num: u8) -> Option<Self> {
+        if (1..=9).contains(&num) {
+            Some(Self::ALL_PRESETS[(num - 1) as usize])
+        } else {
+            None
+        }
+    }
+
     /// Semitone intervals from the root (always sorted and starting with `0`).
     pub fn intervals(self) -> &'static [u8] {
         match self {
             Self::MinorPentatonic => &[0, 3, 5, 7, 10],
-            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
+            Self::MajorPentatonic => &[0, 2, 4, 7, 9],
             Self::NaturalMinor => &[0, 2, 3, 5, 7, 8, 10],
+            Self::Major => &[0, 2, 4, 5, 7, 9, 11],
             Self::Dorian => &[0, 2, 3, 5, 7, 9, 10],
             Self::Blues => &[0, 3, 5, 6, 7, 10],
+            Self::Phrygian => &[0, 1, 3, 5, 7, 8, 10],
+            Self::Lydian => &[0, 2, 4, 6, 7, 9, 11],
+            Self::Mixolydian => &[0, 2, 4, 5, 7, 9, 10],
         }
     }
 
     pub fn display_name(self) -> &'static str {
         match self {
             Self::MinorPentatonic => "Minor Pentatonic",
-            Self::Major => "Major",
+            Self::MajorPentatonic => "Major Pentatonic",
             Self::NaturalMinor => "Natural Minor",
+            Self::Major => "Major",
             Self::Dorian => "Dorian",
             Self::Blues => "Blues",
+            Self::Phrygian => "Phrygian",
+            Self::Lydian => "Lydian",
+            Self::Mixolydian => "Mixolydian",
         }
     }
 }
@@ -143,10 +211,14 @@ impl FromStr for ScaleKind {
             "minor pentatonic" | "min pent" | "pentatonic minor" | "pentatonic" => {
                 Ok(Self::MinorPentatonic)
             }
+            "major pentatonic" | "maj pent" | "pentatonic major" => Ok(Self::MajorPentatonic),
             "major" | "maj" | "ionian" => Ok(Self::Major),
             "natural minor" | "minor" | "min" | "aeolian" => Ok(Self::NaturalMinor),
             "dorian" => Ok(Self::Dorian),
             "blues" | "minor blues" => Ok(Self::Blues),
+            "phrygian" => Ok(Self::Phrygian),
+            "lydian" => Ok(Self::Lydian),
+            "mixolydian" | "mixo" => Ok(Self::Mixolydian),
             _ => Err(ScaleError::InvalidScaleKind(s.to_string())),
         }
     }
