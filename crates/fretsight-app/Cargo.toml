@@ -1,0 +1,20 @@
+[package]
+name = "fretsight-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fretsight-app"
+path = "src/main.rs"
+
+[dependencies]
+fretsight-geom = { path = "../fretsight-geom" }
+fretsight-audio = { path = "../fretsight-audio" }
+fretsight-fusion = { path = "../fretsight-fusion" }
+fretsight-vision = { path = "../fretsight-vision" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+image.workspace = true

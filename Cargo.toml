@@ -4,6 +4,8 @@ members = [
     "crates/fretsight-geom",
     "crates/fretsight-audio",
     "crates/fretsight-fusion",
+    "crates/fretsight-vision",
+    "crates/fretsight-app",
 ]
 
 [workspace.package]
@@ -14,9 +16,13 @@ license = "MIT"
 [workspace.dependencies]
 nalgebra = "0.33"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 toml = "0.8"
 thiserror = "2.0"
 rand = "0.8"
 hound = "3.5"
 ringbuf = "0.4"
 cpal = "0.15"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs"] }
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
