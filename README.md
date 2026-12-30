@@ -1,5 +1,8 @@
 # FretSight
 
+> [!WARNING]
+> This project is a work-in-progress, and the current README was slopped out by Gemini 4 Neon. I will be re-writing all of the public-facing docs by hand very soon.
+
 **Real-time 72+ FPS (CPU) multimodal AR guitar fretboard overlay** fusing webcam 8-keypoint/homography tracking (CV) with `< 15 ms` real-FFT audio pitch detection (DSP) in Rust + Python.
 
 See [`SPEC.md`](SPEC.md) for the full engineering specification.
